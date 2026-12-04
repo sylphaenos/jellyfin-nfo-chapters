@@ -1,0 +1,122 @@
+# Build the plugin on every push to main (or manual run).
+# When publishing a GitHub Release (tag like v1.2.0.0), also:
+#   1. attach the plugin zip to the release
+#   2. add the new version to manifest.json
+
+name: Build and Release
+
+on:
+    # push:
+    # branches: [main]
+    release:
+        types: [published]
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: false
+
+env:
+    # Must match `framework` in build.yaml
+    DOTNET_VERSION: '10.0.x'
+    JPRM_VERSION: '1.1.0'
+
+jobs:
+    build:
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+        outputs:
+            zip: ${{ steps.build.outputs.zip }}
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v7
+              with:
+                  persist-credentials: false # don't leave the token in .git/config
+
+            - name: Setup .NET
+              uses: actions/setup-dotnet@v6
+              with:
+                  dotnet-version: ${{ env.DOTNET_VERSION }}
+
+            - name: Install jprm
+              run: pip install "jprm==${JPRM_VERSION}"
+
+            - name: Build plugin zip
+              id: build
+              env:
+                  EVENT_NAME: ${{ github.event_name }}
+              run: |
+                  mkdir -p artifacts
+                  ARGS=(--output=./artifacts)
+                  if [ "$EVENT_NAME" = "release" ]; then
+                    # tag "v1.2.0.0" -> "1.2.0.0"
+                    ARGS+=(--version="${GITHUB_REF_NAME#v}")
+                  fi
+                  # without --version, jprm uses the version in build.yaml
+                  ZIP=$(jprm plugin build . "${ARGS[@]}")
+                  echo "zip=$(basename "$ZIP")" >> "$GITHUB_OUTPUT"
+                  echo "Built $ZIP"
+
+            - name: Upload workflow artifact
+              uses: actions/upload-artifact@v7
+              with:
+                  path: artifacts/${{ steps.build.outputs.zip }}
+                  archive: false
+
+    publish:
+        needs: build
+        if: github.event_name == 'release'
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write # upload release asset + push manifest.json
+        env:
+            ZIP: ${{ needs.build.outputs.zip }}
+            DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+            GH_TOKEN: ${{ github.token }}
+        steps:
+            - name: Download plugin zip
+              uses: actions/download-artifact@v8
+              with:
+                  name: ${{ needs.build.outputs.zip }}
+                  path: artifacts
+                  skip-decompress: true
+
+            - name: Check plugin zip
+              run: |
+                  ls -la artifacts
+                  # make sure the file has the jprm name (used in the release URL)
+                  FILE=$(find artifacts -type f | head -n 1)
+                  [ "$FILE" = "artifacts/$ZIP" ] || mv "$FILE" "artifacts/$ZIP"
+                  # fail early if it is not the plugin zip
+                  unzip -l "artifacts/$ZIP" | grep -q "meta.json"
+
+            - name: Attach zip to release
+              run: gh release upload "$GITHUB_REF_NAME" "artifacts/$ZIP" --clobber --repo "$GITHUB_REPOSITORY"
+
+            - name: Checkout default branch (for manifest.json)
+              uses: actions/checkout@v7
+              with:
+                  ref: ${{ github.event.repository.default_branch }}
+                  path: repo-main
+
+            - name: Install jprm
+              run: pip install "jprm==${JPRM_VERSION}"
+
+            - name: Add version to manifest.json
+              run: |
+                  URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${ZIP}"
+                  jprm repo add --plugin-url "$URL" ./repo-main/manifest.json "artifacts/$ZIP"
+
+            - name: Commit and push manifest.json
+              working-directory: repo-main
+              run: |
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  git add manifest.json
+                  git diff --cached --quiet && { echo "No manifest change"; exit 0; }
+                  git commit -m "Update manifest.json for ${GITHUB_REF_NAME}"
+                  git push origin "HEAD:${DEFAULT_BRANCH}"
