@@ -153,9 +153,11 @@ public abstract class NfoChapterProvider<T> : ICustomMetadataProvider<T>, IRemot
             }
 
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            var sourceInfo = new FileInfo(source!);
 
-            // A symlink, so the image isn't stored twice. Skip if the right link is already there.
-            if (existing.LinkTarget != source)
+            // A symlink, so the image isn't stored twice. Skip if the right link
+            // (or an up-to-date copy, see below) is already there.
+            if (existing.LinkTarget != source && !IsSameCopy(existing, sourceInfo))
             {
                 if (existing.Exists || existing.LinkTarget != null)
                 {
@@ -171,11 +173,13 @@ public abstract class NfoChapterProvider<T> : ICustomMetadataProvider<T>, IRemot
                     // For example Windows without permission to make symlinks.
                     _logger.LogWarning("NFO chapters: could not make symlink, copying {Image}", source);
                     File.Copy(source!, target, true);
+                    // Same time as the source, so IsSameCopy can find this copy next time.
+                    File.SetLastWriteTimeUtc(target, sourceInfo.LastWriteTimeUtc);
                 }
             }
 
             chapter.ImagePath = target;
-            chapter.ImageDateModified = File.GetLastWriteTimeUtc(source!);
+            chapter.ImageDateModified = sourceInfo.LastWriteTimeUtc;
             return true;
         }
         catch (Exception ex)
@@ -183,6 +187,18 @@ public abstract class NfoChapterProvider<T> : ICustomMetadataProvider<T>, IRemot
             _logger.LogError(ex, "NFO chapters: could not copy image {Image}", source);
             return false;
         }
+    }
+
+    /// <summary>
+    /// True if <paramref name="existing"/> is a plain file (not a symlink) with the same size and
+    /// last write time as <paramref name="source"/>: a copy made by an earlier run.
+    /// </summary>
+    private static bool IsSameCopy(FileInfo existing, FileInfo source)
+    {
+        return existing.LinkTarget == null
+            && existing.Exists
+            && existing.Length == source.Length
+            && existing.LastWriteTimeUtc == source.LastWriteTimeUtc;
     }
 
     /// <summary>
